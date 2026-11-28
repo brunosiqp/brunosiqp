@@ -1,12 +1,14 @@
 """
 Generates github-stats.svg: a "GitHub Activity" card with aggregate numbers for the
 token owner. Commits are counted straight from every owned repository (public and
-private), because GitHub's contribution calendar hides private work unless the
-profile setting "Private contributions" is on. Only totals are printed or drawn,
-never repository names.
+private) and from every repository the owner collaborates on or contributed to,
+because GitHub's contribution calendar can hide private work from API tokens. Each
+day then takes the larger of that count and GitHub's own calendar, so the card never
+shows less than the profile. Only totals are printed or drawn, never repository names.
 """
 
 import math
+from collections import Counter
 import os
 import sys
 import time
@@ -37,12 +39,26 @@ query($cursor: String) {
 # Brazil has no daylight saving time since 2019, so a fixed offset is enough.
 LOCAL_TZ = timezone(timedelta(hours=-3))
 
-# Commits made by workflows under the owner's identity; not real work.
-AUTOMATED_PREFIXES = (
-    "chore: atualiza estatísticas",
-    "chore: update GitHub stats",
-    "chore: update language stats",
-)
+CONTRIBUTED_QUERY = """
+query {
+  viewer {
+    repositoriesContributedTo(first: 100, includeUserRepositories: false,
+                              contributionTypes: [COMMIT, PULL_REQUEST, ISSUE]) {
+      nodes { nameWithOwner isFork }
+    }
+  }
+}
+"""
+
+CALENDAR_QUERY = """
+query($from: DateTime!, $to: DateTime!) {
+  viewer {
+    contributionsCollection(from: $from, to: $to) {
+      contributionCalendar { weeks { contributionDays { date contributionCount } } }
+    }
+  }
+}
+"""
 
 # (key in the stats dict, label shown on the card), in display order.
 STAT_ROWS = [
@@ -128,10 +144,6 @@ def local_date(timestamp):
     return moment.astimezone(LOCAL_TZ).date().isoformat()
 
 
-def is_automated(message):
-    return message.startswith(AUTOMATED_PREFIXES)
-
-
 def commit_dates(token, login, repo, since):
     """Local dates of the user's own commits on the default branch of `repo`."""
     return [
@@ -139,8 +151,25 @@ def commit_dates(token, login, repo, since):
         for item in rest_pages(token, f"{API}/repos/{repo}/commits",
                                {"author": login, "since": since, "per_page": 100})
         if (item.get("author") or {}).get("login") == login
-        and not is_automated(item["commit"]["message"])
     ]
+
+
+def other_repos(token, owned):
+    """Non-fork repositories the user does not own but collaborates on or contributed to."""
+    names = {r["full_name"] for r in rest_pages(token, f"{API}/user/repos",
+                                                 {"affiliation": "collaborator,organization_member", "per_page": 100})
+             if not r["fork"]}
+    nodes = graphql(token, CONTRIBUTED_QUERY)["viewer"]["repositoriesContributedTo"]["nodes"]
+    names |= {n["nameWithOwner"] for n in nodes if not n["isFork"]}
+    return sorted(names - set(owned))
+
+
+def calendar_counts(token, start, end):
+    """GitHub's own contribution calendar as {local date: count}, active days only."""
+    data = graphql(token, CALENDAR_QUERY, {"from": f"{start.isoformat()}T03:00:00Z",
+                                           "to": f"{(end + timedelta(days=1)).isoformat()}T02:59:59Z"})
+    weeks = data["viewer"]["contributionsCollection"]["contributionCalendar"]["weeks"]
+    return {d["date"]: d["contributionCount"] for w in weeks for d in w["contributionDays"] if d["contributionCount"]}
 
 
 def search_dates(token, query):
@@ -187,13 +216,16 @@ def fetch_stats(token, today=None):
             break
 
     login = first["login"]
+    owned = [r["nameWithOwner"] for r in repos if not r["isFork"] and not r["isEmpty"]]
+    try:
+        extra = other_repos(token, {r["nameWithOwner"] for r in repos})
+    except (requests.RequestException, RuntimeError, KeyError, TypeError):
+        extra = []
     commits = []
     skipped = 0
-    for repo in repos:
-        if repo["isFork"] or repo["isEmpty"]:
-            continue
+    for name in owned + extra:
         try:
-            commits += commit_dates(token, login, repo["nameWithOwner"], since)
+            commits += commit_dates(token, login, name, since)
         except requests.RequestException:
             # The error text contains the repository URL; never let it reach the public log.
             skipped += 1
@@ -202,7 +234,14 @@ def fetch_stats(token, today=None):
 
     year_start = year_ago.isoformat()
     commits = [d for d in commits if d >= year_start]
-    activity = commits + prs + issues
+    ours = Counter(commits + prs + issues)
+    try:
+        github = calendar_counts(token, year_ago, today)
+    except (requests.RequestException, RuntimeError, KeyError, TypeError):
+        github = {}
+    merged = Counter({day: max(ours.get(day, 0), github.get(day, 0))
+                      for day in set(ours) | set(github) if year_start <= day <= today.isoformat()})
+    activity = list(merged.elements())
     return {
         "contributions": len(activity),
         "commits": len(commits),
@@ -214,6 +253,7 @@ def fetch_stats(token, today=None):
         "since": int(first["createdAt"][:4]),
         "calendar": build_calendar(activity, today),
         "skipped_repositories": skipped,
+        "repositories_scanned": len(owned) + len(extra),
     }
 
 
@@ -346,6 +386,7 @@ def main():
 
     for key, label in STAT_ROWS:
         print(f"{label}: {stats[key]}")
+    print(f"Repositories scanned: {stats['repositories_scanned']}")
     if stats["skipped_repositories"]:
         print(f"Skipped repositories (API error): {stats['skipped_repositories']}")
 

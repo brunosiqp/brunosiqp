@@ -124,11 +124,31 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(github_stats.local_date("2026-05-03T01:30:00Z"), "2026-05-02")
         self.assertEqual(github_stats.local_date("2026-05-03T12:00:00Z"), "2026-05-03")
 
-    def test_is_automated_matches_bot_commits(self):
-        self.assertTrue(github_stats.is_automated("chore: atualiza estatísticas de linguagens"))
-        self.assertTrue(github_stats.is_automated("chore: update GitHub stats"))
-        self.assertTrue(github_stats.is_automated("chore: update language stats"))
-        self.assertFalse(github_stats.is_automated("feat: add runner"))
+    def test_commit_dates_keeps_workflow_commits_like_github_does(self):
+        items = [commit("2026-10-14T12:00:00Z", "chore: update GitHub stats"),
+                 commit("2026-10-14T13:00:00Z", "feat: work"),
+                 commit("2026-10-14T14:00:00Z", login="someone-else")]
+        with mock.patch.object(github_stats, "rest_pages", return_value=iter(items)):
+            self.assertEqual(github_stats.commit_dates("t", "brunosiqp", "o/r", "2026-01-01T00:00:00Z"),
+                             ["2026-10-14", "2026-10-14"])
+
+    def test_other_repos_merges_affiliations_and_contributed_without_forks_or_owned(self):
+        rest = [{"full_name": "org/x", "fork": False}, {"full_name": "org/fork", "fork": True},
+                {"full_name": "brunosiqp/a", "fork": False}]
+        gql = {"viewer": {"repositoriesContributedTo": {"nodes": [
+            {"nameWithOwner": "other/y", "isFork": False}, {"nameWithOwner": "org/x", "isFork": False},
+            {"nameWithOwner": "other/f", "isFork": True}]}}}
+        with (mock.patch.object(github_stats, "rest_pages", return_value=iter(rest)),
+              mock.patch.object(github_stats, "graphql", return_value=gql)):
+            self.assertEqual(github_stats.other_repos("t", {"brunosiqp/a"}), ["org/x", "other/y"])
+
+    def test_calendar_counts_reads_github_calendar(self):
+        gql = {"viewer": {"contributionsCollection": {"contributionCalendar": {"weeks": [
+            {"contributionDays": [{"date": "2026-10-13", "contributionCount": 4},
+                                  {"date": "2026-10-14", "contributionCount": 0}]}]}}}}
+        with mock.patch.object(github_stats, "graphql", return_value=gql):
+            self.assertEqual(github_stats.calendar_counts("t", date(2026, 1, 1), date(2026, 10, 14)),
+                             {"2026-10-13": 4})
 
     def test_build_calendar_covers_53_weeks_ending_today(self):
         today = date(2026, 10, 14)  # a Wednesday
@@ -189,16 +209,39 @@ class HelperTests(unittest.TestCase):
         with mock.patch.object(github_stats.requests, "get", return_value=resp):
             self.assertEqual(list(github_stats.rest_pages("t", "https://api.github.com/x")), [])
 
-    def test_commit_dates_keeps_only_own_manual_commits(self):
-        items = [commit("2026-10-14T12:00:00Z"),
-                 commit("2026-10-13T12:00:00Z", "chore: update GitHub stats"),
-                 commit("2026-10-12T12:00:00Z", login="someone-else")]
-        with mock.patch.object(github_stats, "rest_pages", return_value=iter(items)):
-            dates = github_stats.commit_dates("t", "brunosiqp", "brunosiqp/a", "2025-10-14T00:00:00Z")
-        self.assertEqual(dates, ["2026-10-14"])
-
 
 class FetchStatsTests(unittest.TestCase):
+    def setUp(self):
+        for name, value in (("other_repos", []), ("calendar_counts", {})):
+            patcher = mock.patch.object(github_stats, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_fetch_stats_scans_non_owned_repos_and_never_counts_below_github(self):
+        def fake_commits(token, login, repo, since):
+            return {"brunosiqp/a": ["2026-10-14"], "brunosiqp/b": [], "org/x": ["2026-10-13", "2026-10-13"]}[repo]
+
+        with (mock.patch.object(github_stats, "graphql", return_value=VIEWER),
+              mock.patch.object(github_stats, "other_repos", return_value=["org/x"]),
+              mock.patch.object(github_stats, "calendar_counts", return_value={"2026-10-12": 5, "2026-10-13": 1}),
+              mock.patch.object(github_stats, "commit_dates", side_effect=fake_commits),
+              mock.patch.object(github_stats, "search_dates", return_value=[])):
+            stats = github_stats.fetch_stats("t", today=date(2026, 10, 14))
+        self.assertEqual(stats["commits"], 3)
+        self.assertEqual(stats["contributions"], 8)  # 1 + max(2, 1) + 5 from GitHub's own calendar
+        self.assertEqual(sum(d["count"] for w in stats["calendar"] for d in w), 8)
+        self.assertEqual(stats["stars"], 3)  # only owned repos
+        self.assertEqual(stats["repositories_scanned"], 3)
+
+    def test_fetch_stats_survives_failing_extra_sources(self):
+        with (mock.patch.object(github_stats, "graphql", return_value=VIEWER),
+              mock.patch.object(github_stats, "other_repos", side_effect=github_stats.requests.HTTPError("x")),
+              mock.patch.object(github_stats, "calendar_counts", side_effect=RuntimeError("x")),
+              mock.patch.object(github_stats, "commit_dates", return_value=["2026-10-14"]),
+              mock.patch.object(github_stats, "search_dates", return_value=[])):
+            stats = github_stats.fetch_stats("t", today=date(2026, 10, 14))
+        self.assertEqual(stats["commits"], 2)
+
     def test_graphql_raises_on_errors(self):
         with mock.patch.object(github_stats.requests, "post",
                                return_value=fake_response({"errors": [{"message": "x"}]})):
