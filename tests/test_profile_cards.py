@@ -48,11 +48,10 @@ class ProjectCardTests(unittest.TestCase):
         self.assertEqual(first["license"], "MIT")
         self.assertIn(">MIT<", profile_cards.project_card(first))
 
-    def test_readme_shows_every_project_card(self):
+    def test_readme_hides_featured_projects(self):
         readme = open(os.path.join(os.path.dirname(__file__), "..", "README.md"), encoding="utf-8").read()
-        for project in profile_cards.PROJECTS:
-            self.assertIn(f'./{profile_cards.card_file(project)}', readme)
-            self.assertIn(f'https://github.com/brunosiqp/{project["name"]}', readme)
+        self.assertNotIn("## Featured projects", readme)
+        self.assertNotIn("./assets/projects/", readme)
 
     def test_every_project_has_a_card_file_name(self):
         names = [profile_cards.card_file(p) for p in profile_cards.PROJECTS]
@@ -186,12 +185,10 @@ class MicrosoftLearnCardTests(unittest.TestCase):
         entries = profile_cards.MICROSOFT_LEARN + [dict(profile_cards.MICROSOFT_LEARN[0], title="Hidden module", enabled=False)]
         self.assertNotIn("Hidden module", profile_cards.microsoft_learn_card(entries))
 
-    def test_readme_embeds_new_sections_after_education(self):
+    def test_readme_hides_certifications_and_learn(self):
         readme = open(os.path.join(os.path.dirname(__file__), "..", "README.md"), encoding="utf-8").read()
-        order = [readme.index(h) for h in ("## Education", "## Certifications", "## Microsoft Learn", "## Contact")]
-        self.assertEqual(order, sorted(order))
-        self.assertIn("./assets/certifications.svg", readme)
-        self.assertIn("./assets/microsoft-learn.svg", readme)
+        for text in ("## Certifications", "## Microsoft Learn", "certifications.svg", "microsoft-learn.svg"):
+            self.assertNotIn(text, readme)
 
 
 class WriteAllTests(unittest.TestCase):
